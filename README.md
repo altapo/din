@@ -1,6 +1,6 @@
 <div align="center">
 
-## [Конструктор электрического щита онлайн](https://altapo.github.io/din/)
+### [Конструктор электрического щита онлайн](https://altapo.github.io/din/)
 
 </div>
 
