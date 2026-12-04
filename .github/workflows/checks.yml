@@ -20,7 +20,7 @@ jobs:
           node --check js/app.js
           node --check js/project-format.js
           node --check js/storage.js
-          node --check mdi-icons.js
+          node --check js/mdi-icons.js
       - name: Проверки формата и хранилища
         run: npm run test:unit
       - name: Проверки в Chrome

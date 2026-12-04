@@ -5,7 +5,7 @@
 This is a static, Russian-language electrical panel designer and DIN-rail label tool.
 
 - `index.html` contains the interface, inline CSS, application state, event handlers, import/export logic, and print layouts.
-- `mdi-icons.js` exposes `window.ALL_MDI_ICONS`, the Material Design Icons name catalog.
+- `js/mdi-icons.js` exposes `window.ALL_MDI_ICONS`, the Material Design Icons name catalog.
 - `din-panel-config-YYYY-MM-DD.json` files are saved panel configurations. Preserve these snapshots unless a change explicitly targets them.
 
 There are no separate source, asset, or test directories. Fonts and the Material Design Icons stylesheet load from external providers.
