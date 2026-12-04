@@ -4,11 +4,13 @@
 
 This is a static, Russian-language electrical panel designer and DIN-rail label tool.
 
-- `index.html` contains the interface, inline CSS, application state, event handlers, import/export logic, and print layouts.
+- `index.html` contains the interface; `css/app.css` contains screen and print styles.
+- `js/app.js` handles state, rendering, history, and interaction. `js/project-format.js` validates imports; `js/storage.js` guards browser storage.
+- `tests/` contains Node tests, isolated Chrome scenarios, and performance benchmarks.
 - `js/mdi-icons.js` exposes `window.ALL_MDI_ICONS`, the Material Design Icons name catalog.
 - `din-panel-config-YYYY-MM-DD.json` files are saved panel configurations. Preserve these snapshots unless a change explicitly targets them.
 
-There are no separate source, asset, or test directories. Fonts and the Material Design Icons stylesheet load from external providers.
+Images live in `img/`. Fonts and the Material Design Icons stylesheet load from external providers.
 
 ## Build, Test, and Development Commands
 
@@ -26,7 +28,7 @@ Validate a configuration's JSON syntax with:
 python3 -m json.tool din-panel-config-2026-11-17.json > /dev/null
 ```
 
-No automated test, lint, or formatting commands are configured.
+Use `npm test` for all tests, `npm run test:unit` for Node tests, and `npm run test:browser` for Chrome scenarios. Node.js 22+ and Chrome are required; npm dependencies are not needed. `npm run benchmark` measures a synthetic panel. See `tests/README.md`. No formatter or linter is configured.
 
 ## Coding Style & Naming Conventions
 
@@ -36,8 +38,8 @@ Reuse existing CSS variables, normalization helpers, and icon aliases. Keep edit
 
 ## Testing Guidelines
 
-Use manual browser checks; no test framework or coverage threshold exists. Import a dated configuration, edit and move devices, check icon selection and wiring, export and reimport JSON, and reload to verify autosave. For visual changes, inspect both themes, narrow screens, and label print preview. Check the browser console for errors. Export a backup before testing destructive actions.
+Tests use Node’s built-in runner and Chrome DevTools Protocol. Name Node tests `*.test.cjs`; put browser scenarios in `tests/scenarios/`. No coverage threshold is configured. Run `npm test` after behavioral changes. Import a dated configuration, edit and move devices, check icon selection and wiring, export and reimport JSON, and reload to verify autosave. For visual changes, inspect both themes, narrow screens, and label print preview. Check the browser console for errors. Export a backup before testing destructive actions.
 
 ## Commit & Pull Request Guidelines
 
-This checkout has no Git metadata, so existing commit conventions cannot be verified. Use concise, imperative commit subjects describing one focused change. Pull requests should explain the behavior changed, list manual verification steps, link relevant issues, and include screenshots for interface or print-layout changes. Call out configuration-format or persistence changes explicitly.
+Use concise, imperative Russian commit subjects describing one focused change. Pull requests should explain the behavior changed, list manual verification steps, link relevant issues, and include screenshots for interface or print-layout changes. Call out configuration-format or persistence changes explicitly.

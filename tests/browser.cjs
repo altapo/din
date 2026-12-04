@@ -4,8 +4,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { project: layoutProject, scenarios: layoutScenarios } = require('./scenarios/layout.cjs');
+const renderingScenarios = require('./scenarios/rendering.cjs');
 
 const root = path.resolve(__dirname, '..');
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'din-browser-'));
@@ -25,6 +26,11 @@ const fixture = {
 };
 
 async function main() {
+    const baseline = process.argv.find(argument => argument.startsWith('--baseline='))?.slice('--baseline='.length);
+    if (baseline && (!process.argv.includes('--benchmark') || !/^[0-9a-f]{7,40}$/i.test(baseline))) {
+        throw new Error('Use --baseline=<commit SHA> only with --benchmark.');
+    }
+    const baselineApp = baseline ? execFileSync('git', ['show', `${baseline}:js/app.js`], { cwd: root }) : null;
     const server = http.createServer((request, response) => {
         const filename = path.resolve(root, '.' + decodeURIComponent(new URL(request.url, 'http://localhost').pathname));
         if (!filename.startsWith(root + path.sep) && filename !== root) {
@@ -32,6 +38,11 @@ async function main() {
             return;
         }
         const file = filename === root ? path.join(root, 'index.html') : filename;
+        if (baselineApp && file === path.join(root, 'js/app.js')) {
+            response.setHeader('Content-Type', 'text/javascript');
+            response.end(baselineApp);
+            return;
+        }
         fs.readFile(file, (error, data) => {
             if (error) return response.writeHead(404).end();
             response.setHeader('Content-Type', file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html');
@@ -110,6 +121,10 @@ async function main() {
         const appUrl = `http://127.0.0.1:${server.address().port}/`;
         await cdp('Page.navigate', { url: appUrl });
         await ready();
+        if (process.argv.includes('--benchmark')) {
+            await require('./benchmark.cjs')(evaluate);
+            return;
+        }
         for (const filename of fs.readdirSync(root).filter(name => /^din-panel-config-.*\.json$/.test(name))) {
             const raw = fs.readFileSync(path.join(root, filename), 'utf8');
             const original = JSON.parse(raw);
@@ -119,8 +134,9 @@ async function main() {
             console.log('PASS local legacy configuration', filename);
         }
         await check('fresh startup and default rails', "state.project.rails.length === 4 && document.querySelectorAll('.rail').length === 4");
-        for (const { name, run } of layoutScenarios) {
-            await check(name, `(() => {
+        await check('icon search and icon buttons are deferred at startup', "mdiIconSearchIndex.size===0 && els.iconGridItems.children.length===0");
+        for (const { name, run } of [...layoutScenarios, ...renderingScenarios]) {
+            await check(name, `(async () => {
                 const previous = { project: state.project, history: state.history.slice(), historyIndex: state.historyIndex };
                 try {
                     state.project = parseImportConfig(${JSON.stringify(JSON.stringify(layoutProject))});
@@ -128,7 +144,7 @@ async function main() {
                     state.historyIndex = -1;
                     recordHistory();
                     render();
-                    return (${run.toString()})();
+                    return await (${run.toString()})();
                 } finally {
                     Object.assign(state, previous);
                     clearTransientState();
@@ -136,6 +152,7 @@ async function main() {
                 }
             })()`);
         }
+        await check('icon picker builds the search index on demand and keeps Russian aliases', "(() => { openDeviceModal({railId:state.project.rails[0].id}); const ready=mdiIconSearchIndex.size===mdiIcons.length && els.iconGridItems.children.length>0 && filterMdiIcons('насос').includes('mdi-pump'); closeDeviceModal(); return ready; })()");
         await evaluate(`openImportModal(); els.importInput.value = ${JSON.stringify(JSON.stringify(fixture))}; applyImportConfig(); flushAutosave();`);
         await check('import and escaped titles', "state.project.wires.length === 1 && document.querySelector('[data-device=\"device\"] strong').textContent === 'Автомат <b>тест</b>' && !document.querySelector('[data-device=\"device\"] strong b')");
         await check('normalization does not mutate its argument', "(() => { const p = createProject(); const rails = p.rails; return normalizeProject(p) !== p && p.rails === rails; })()");

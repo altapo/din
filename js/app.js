@@ -238,9 +238,10 @@
       label: 'mdi-label-outline'
     };
     const FALLBACK_MDI_ICONS = Array.from(new Set(Object.values(MDI_NAME_MAP))).sort();
-    let mdiIcons = Array.isArray(window.ALL_MDI_ICONS) && window.ALL_MDI_ICONS.length
+    const mdiIcons = Array.isArray(window.ALL_MDI_ICONS) && window.ALL_MDI_ICONS.length
       ? [...window.ALL_MDI_ICONS]
       : [...FALLBACK_MDI_ICONS];
+    const mdiIconNames = new Set(mdiIcons);
     const MDI_RU_TOKEN_MAP = {
       access: ['доступ'],
       account: ['аккаунт', 'учетная запись', 'учетка', 'пользователь', 'профиль'],
@@ -444,6 +445,8 @@
     }, {});
     const mdiIconSearchIndex = new Map();
     const ICON_RENDER_BATCH = 180;
+    const ICON_FILTER_CACHE_LIMIT = 100;
+    let mdiSearchReady = false;
     const iconFilterCache = new Map();
     let lastRenderedIconQuery = '';
     let lastRenderedSelectedIcon = '';
@@ -642,7 +645,9 @@
     function flushAutosave(force = false) {
       clearTimeout(autosaveTimer);
       if (autosavePaused || activePointerCancel) return false;
-      const serialized = JSON.stringify(state.project);
+      const serialized = preparedProject?.project === state.project
+        ? preparedProject.snapshot
+        : JSON.stringify(state.project);
       if (serialized === lastAutosave && force !== true) return true;
       if (lastAutosave !== null && !storage.write(STORAGE_KEY + '-backup', lastAutosave)) return false;
       if (!storage.write(STORAGE_KEY + '-autosave', serialized)) return false;
@@ -679,13 +684,49 @@
       if (document.visibilityState === 'hidden') flushAutosave();
     });
 
+    let boardElements = null;
+    let boardSelectionKey = null;
+    let boardSelectionRoot = null;
+
+    function getBoardElements() {
+      if (boardElements?.board?.isConnected && boardElements.board.parentElement === els.rails) return boardElements;
+      const board = els.rails.querySelector('.board');
+      const collect = attribute => new Map(Array.from(board?.querySelectorAll(`[${attribute}]`) || [], element => [element.getAttribute(attribute), element]));
+      boardElements = {
+        board,
+        devices: collect('data-device'),
+        terminals: collect('data-terminal'),
+        terminalRows: collect('data-terminal-row'),
+        zones: collect('data-occupied-zone'),
+        phaseStrips: collect('data-phase-strip')
+      };
+      return boardElements;
+    }
+
+    function syncBoardSelection() {
+      const elements = getBoardElements();
+      const key = JSON.stringify([state.editingId, state.selectedTerminalId, state.phaseFilter, state.pendingWireDeviceId]);
+      if (key === boardSelectionKey && elements.board === boardSelectionRoot) return;
+      boardSelectionKey = key;
+      boardSelectionRoot = elements.board;
+      for (const [id, element] of elements.devices) {
+        element.classList.toggle('selected', state.editingId === id);
+        const device = findDevice(id)?.device;
+        const filtered = Boolean(state.phaseFilter && device && !device.phases.includes(state.phaseFilter));
+        element.classList.toggle('phase-filtered', filtered);
+      }
+      for (const [id, element] of elements.terminals) element.classList.toggle('selected', state.selectedTerminalId === id);
+      syncWirePendingDevice();
+    }
+
     function scheduleBoardPreview() {
       if (boardPreviewFrame) return;
       boardPreviewFrame = requestAnimationFrame(() => {
         boardPreviewFrame = 0;
+        const elements = getBoardElements();
         for (const rail of state.project.rails) {
           for (const device of rail.devices) {
-            const element = els.rails.querySelector(`[data-device="${CSS.escape(device.id)}"]`);
+            const element = elements.devices.get(device.id);
             if (!element) continue;
             element.style.setProperty('--start', device.start);
             element.style.setProperty('--width', device.width);
@@ -694,18 +735,18 @@
             element.dataset.deviceWidth = device.width;
             element.classList.toggle('wide-device', device.width >= 3);
             element.classList.toggle('selected', state.editingId === device.id);
-            const zone = els.rails.querySelector(`[data-occupied-zone="${CSS.escape(device.id)}"]`);
+            const zone = elements.zones.get(device.id);
             zone?.style.setProperty('--occupied-start', device.start);
             zone?.style.setProperty('--occupied-width', device.width);
-            const strip = els.rails.querySelector(`[data-phase-strip="${CSS.escape(device.id)}"]`);
+            const strip = elements.phaseStrips.get(device.id);
             strip?.style.setProperty('--phase-start', device.start);
             strip?.style.setProperty('--phase-width', device.width);
           }
         }
         for (const row of TERMINAL_ROWS) {
-          const parent = els.rails.querySelector(`[data-terminal-row="${row}"]`);
+          const parent = elements.terminalRows.get(row);
           for (const terminal of state.project.terminals[row]) {
-            const element = els.rails.querySelector(`[data-terminal="${CSS.escape(terminal.id)}"]`);
+            const element = elements.terminals.get(terminal.id);
             if (!element || !parent) continue;
             if (element.parentElement !== parent) parent.append(element);
             element.style.setProperty('--start', terminal.start);
@@ -742,6 +783,7 @@
       const cancel = () => {
         cleanup();
         state.project = projectFromSnapshot(snapshot);
+        renderedSections.rails = null;
         resizingDeviceId = null;
         if (onCancel) onCancel();
         else {
@@ -814,7 +856,7 @@
       const raw = String(name || '').trim();
       const withPrefix = raw && !raw.startsWith('mdi-') ? `mdi-${raw}` : raw;
       const normalized = MDI_NAME_MAP[name] || MDI_NAME_MAP[raw] || withPrefix;
-      return mdiIcons.includes(normalized) ? normalized : 'mdi-label-outline';
+      return mdiIconNames.has(normalized) ? normalized : 'mdi-label-outline';
     }
 
     function displayIconName(name) {
@@ -1186,6 +1228,7 @@
     }
 
     function buildMdiIconSearchIndex() {
+      if (mdiSearchReady) return;
       for (const name of mdiIcons) {
         const tokens = String(name || '')
           .replace(/^mdi-/, '')
@@ -1233,11 +1276,13 @@
           .filter(Boolean);
         mdiIconSearchIndex.set(name, Array.from(new Set(normalizedTerms)));
       }
+      mdiSearchReady = true;
     }
 
     function filterMdiIcons(query) {
       const normalizedQuery = normalizeSearchText(query);
       if (iconFilterCache.has(normalizedQuery)) return iconFilterCache.get(normalizedQuery);
+      if (normalizedQuery) buildMdiIconSearchIndex();
       const queryTokens = normalizedQuery ? normalizedQuery.split(' ').filter(Boolean) : [];
       const result = !normalizedQuery
         ? mdiIcons
@@ -1245,6 +1290,7 @@
           const searchTerms = mdiIconSearchIndex.get(name) || [normalizeSearchText(name)];
           return queryTokens.every(token => searchTerms.some(term => term.includes(token)));
         });
+      if (iconFilterCache.size >= ICON_FILTER_CACHE_LIMIT) iconFilterCache.delete(iconFilterCache.keys().next().value);
       iconFilterCache.set(normalizedQuery, result);
       return result;
     }
@@ -1359,6 +1405,7 @@
     }
 
     function unlinkConsumersFromOtherDevices(consumerIds, targetDeviceId) {
+      projectIndexes = null;
       const ids = new Set(normalizeDeviceConsumerIds(consumerIds));
       if (!ids.size) return;
       for (const rail of state.project.rails) {
@@ -1606,12 +1653,63 @@
       closeColorPopover();
     }
 
-    function findDevice(id) {
+    let projectIndexes = null;
+    let preparedProject = null;
+    let pendingRenderProject = null;
+    let renderedLabelsRails = null;
+    let renderedLabelsSettings = null;
+    const renderedSections = {};
+    let renderedSelectorsKey = null;
+    let renderFrame = 0;
+    let wireRenderPending = false;
+    let textMeasurePending = false;
+
+    // Замена модели обновляет индексы автоматически; изменение связей сбрасывает их явно.
+    function getProjectIndexes() {
+      if (projectIndexes?.project === state.project) return projectIndexes;
+      const indexes = {
+        project: state.project,
+        devices: new Map(),
+        consumers: new Map(),
+        terminals: new Map(),
+        wires: new Map(),
+        deviceByConsumer: new Map()
+      };
       for (const rail of state.project.rails) {
-        const device = rail.devices.find(item => item.id === id);
-        if (device) return { rail, device };
+        for (const device of rail.devices) {
+          const entry = { rail, device };
+          indexes.devices.set(device.id, entry);
+          for (const id of normalizeDeviceConsumerIds(device.consumerIds)) {
+            if (!indexes.deviceByConsumer.has(id)) indexes.deviceByConsumer.set(id, entry);
+          }
+        }
       }
-      return null;
+      for (const consumer of state.project.consumers) indexes.consumers.set(consumer.id, consumer);
+      for (const row of TERMINAL_ROWS) {
+        for (const terminal of state.project.terminals?.[row] || []) indexes.terminals.set(terminal.id, { row, terminal });
+      }
+      for (const wire of state.project.wires || []) indexes.wires.set(wire.id, wire);
+      projectIndexes = indexes;
+      return indexes;
+    }
+
+    // Сериализуем разделы один раз: их строки используются для истории, записи и сравнения.
+    function prepareCurrentProject() {
+      state.project = normalizeProject(state.project);
+      const parts = {};
+      const entries = [];
+      for (const [name, value] of Object.entries(state.project)) {
+        const serialized = JSON.stringify(value);
+        if (serialized === undefined) continue;
+        parts[name] = serialized;
+        entries.push(`${JSON.stringify(name)}:${serialized}`);
+      }
+      preparedProject = { project: state.project, parts, snapshot: `{${entries.join(',')}}` };
+      return preparedProject;
+    }
+
+    function findDevice(id) {
+      return getProjectIndexes().devices.get(id) || null;
     }
 
     function findConnectable(id) {
@@ -1640,15 +1738,28 @@
       els.redoProject.setAttribute('aria-disabled', String(!canRedo));
     }
 
+    const HISTORY_LIMIT = 100;
+    const HISTORY_MEMORY_LIMIT = 16 * 1024 * 1024;
+
     function recordHistory() {
-      const snapshot = projectSnapshot();
+      const prepared = prepareCurrentProject();
+      const snapshot = prepared.snapshot;
+      pendingRenderProject = prepared.project;
+      // Повторно используем подготовку только внутри текущего синхронного изменения.
+      queueMicrotask(() => {
+        if (pendingRenderProject === prepared.project) pendingRenderProject = null;
+      });
+      scheduleAutosave();
       if (state.history[state.historyIndex] === snapshot) {
         syncHistoryButtons();
         return;
       }
       state.history = state.history.slice(0, state.historyIndex + 1);
       state.history.push(snapshot);
-      if (state.history.length > 100) state.history.shift();
+      let bytes = state.history.reduce((sum, entry) => sum + entry.length * 2, 0);
+      while (state.history.length > 1 && (state.history.length > HISTORY_LIMIT || bytes > HISTORY_MEMORY_LIMIT)) {
+        bytes -= state.history.shift().length * 2;
+      }
       state.historyIndex = state.history.length - 1;
       syncHistoryButtons();
     }
@@ -1880,24 +1991,40 @@
     function render() {
       cancelAnimationFrame(boardPreviewFrame);
       boardPreviewFrame = 0;
-      state.project = normalizeProject(state.project);
-      renderRails();
+      const prepared = pendingRenderProject === state.project && preparedProject?.project === state.project
+        ? preparedProject
+        : prepareCurrentProject();
+      pendingRenderProject = null;
+      const { parts } = prepared;
+      const boardChanged = parts.rails !== renderedSections.rails || parts.terminals !== renderedSections.terminals;
+      const consumersChanged = boardChanged || parts.consumers !== renderedSections.consumers;
+      const wireUiKey = JSON.stringify([state.selectedWireId, state.hoveredWireId, state.wiresVisible, state.wireMode]);
+      const wiresChanged = boardChanged || parts.wires !== renderedSections.wires || wireUiKey !== renderedSections.wireUiKey;
+      if (boardChanged || consumersChanged) renderRails({ board: boardChanged, consumers: consumersChanged });
+      else syncBoardSelection();
+      const selectorsKey = JSON.stringify(state.project.rails.map(({ id, name }) => [id, name]));
+      if (selectorsKey !== renderedSelectorsKey) {
+        renderSelectors();
+        renderedSelectorsKey = selectorsKey;
+      }
+      if (boardChanged) els.printLabels.disabled = !state.project.rails.some(rail => rail.devices.length);
       renderLabels();
-      renderSelectors();
-      renderIcons();
+      Object.assign(renderedSections, parts, { wireUiKey });
       scheduleAutosave();
       syncLockToggle();
-      syncWireControls();
-      syncHistoryButtons();
-      requestAnimationFrame(() => {
-        updateWireLayer();
-        updateDeviceTextOverflow();
-        if (document.fonts?.ready) {
-          document.fonts.ready.then(preparePrintDeviceIcons);
-        } else {
-          preparePrintDeviceIcons();
-        }
-      });
+      wireRenderPending ||= wiresChanged;
+      textMeasurePending ||= boardChanged;
+      if (!renderFrame && (wireRenderPending || textMeasurePending)) {
+        renderFrame = requestAnimationFrame(() => {
+          renderFrame = 0;
+          const updateWires = wireRenderPending;
+          const measureText = textMeasurePending;
+          wireRenderPending = false;
+          textMeasurePending = false;
+          if (updateWires) updateWireLayer();
+          if (measureText) updateDeviceTextOverflow();
+        });
+      }
     }
 
     function setAppPage(page) {
@@ -1990,7 +2117,14 @@
     }
 
     function renderLabels() {
-      if (!els.labelSheet) return;
+      if (!els.labelSheet || (state.activePage !== 'labels' && !document.body.classList.contains('print-labels'))) return;
+      const railsKey = preparedProject?.project === state.project
+        ? preparedProject.parts.rails
+        : JSON.stringify(state.project.rails);
+      const settings = JSON.stringify([state.labelHeight, state.labelFont, state.labelFontWeight, state.labelIconPlacement, state.labelCornerStyle, state.configLocked]);
+      if (railsKey === renderedLabelsRails && settings === renderedLabelsSettings) return;
+      renderedLabelsRails = railsKey;
+      renderedLabelsSettings = settings;
       const labelHeight = clamp(parseFloat(state.labelHeight) || 45, 24, 60);
       state.labelHeight = labelHeight;
       els.labelSheet.style.setProperty('--label-height', `${labelHeight}mm`);
@@ -2105,20 +2239,24 @@
     }
 
     function updateDeviceTextOverflow() {
-      document.querySelectorAll('.device small').forEach((description) => {
-        const device = description.closest('.device');
-        const isWideDevice = device && device.getBoundingClientRect().width >= 93;
+      const items = Array.from(getBoardElements().devices.values(), device => ({ device, description: device.querySelector('small') }))
+        .filter(item => item.description);
+      for (const { description } of items) {
         description.classList.remove('is-overflowing');
         description.style.maxHeight = '';
-        if (!isWideDevice) return;
-        if (description.scrollHeight > description.clientHeight + 1 || description.scrollWidth > description.clientWidth + 1) {
-          const lineHeight = parseFloat(getComputedStyle(description).lineHeight) || 12;
-          const fittedLines = Math.max(1, Math.floor((description.clientHeight - 3) / lineHeight));
-          const fittedHeight = fittedLines * lineHeight + 2;
-          description.style.maxHeight = `${fittedHeight}px`;
-          description.classList.add('is-overflowing');
-        }
-      });
+      }
+      const fitted = [];
+      for (const { device, description } of items) {
+        if (device.getBoundingClientRect().width < 93) continue;
+        if (description.scrollHeight <= description.clientHeight + 1 && description.scrollWidth <= description.clientWidth + 1) continue;
+        const lineHeight = parseFloat(getComputedStyle(description).lineHeight) || 12;
+        const fittedLines = Math.max(1, Math.floor((description.clientHeight - 3) / lineHeight));
+        fitted.push({ description, height: fittedLines * lineHeight + 2 });
+      }
+      for (const { description, height } of fitted) {
+        description.style.maxHeight = `${height}px`;
+        description.classList.add('is-overflowing');
+      }
     }
 
     function renderSelectors() {
@@ -2128,6 +2266,8 @@
     }
 
     function renderIcons() {
+      if (!els.deviceModal.classList.contains('open')) return;
+      buildMdiIconSearchIndex();
       const query = String(els.iconSearch?.value || '').trim().toLowerCase();
       const selected = normalizeIconName(state.selectedIcon);
       syncSelectedIconPreview();
@@ -2182,40 +2322,51 @@
       return true;
     }
 
-    function renderRails() {
+    function renderRails({ board = true, consumers = true } = {}) {
       els.rails.dataset.mobileView = state.mobileView;
-      els.rails.innerHTML = `
-        <section class="board" style="--board-slots:${MISTRAL_SLOTS_PER_ROW}">
-          <svg class="wire-layer" data-wire-layer aria-label="Слой проводов"></svg>
-          <svg class="wire-layer wire-overlay-layer" data-wire-overlay-layer aria-label="Активный слой проводов"></svg>
-          <div class="board-rows">
-            ${terminalRowHtml('top')}
-            ${state.project.rails.map((rail, index) => {
-              const free = Math.max(0, rail.slots - rail.devices.reduce((sum, device) => sum + device.width, 0));
-              return `
-                <section class="rail" data-rail="${escapeAttr(rail.id)}" draggable="true" style="--slots:${rail.slots}">
-                  <header class="rail-head">
-                    <div class="rail-meta">
-                      <button class="rail-name-button" type="button" data-edit-rail="${escapeAttr(rail.id)}">${escapeHtml(rail.name)}</button>
-                      <span class="rail-free-slots">${free === 0 ? 'Нет свободных слотов' : `Свободно ${free} из ${rail.slots}`}</span>
+      if (board) {
+        const markup = `
+          <section class="board" style="--board-slots:${MISTRAL_SLOTS_PER_ROW}">
+            <svg class="wire-layer" data-wire-layer aria-label="Слой проводов"></svg>
+            <svg class="wire-layer wire-overlay-layer" data-wire-overlay-layer aria-label="Активный слой проводов"></svg>
+            <div class="board-rows">
+              ${terminalRowHtml('top')}
+              ${state.project.rails.map((rail, index) => {
+                const free = Math.max(0, rail.slots - rail.devices.reduce((sum, device) => sum + device.width, 0));
+                return `
+                  <section class="rail" data-rail="${escapeAttr(rail.id)}" draggable="true" style="--slots:${rail.slots}">
+                    <header class="rail-head">
+                      <div class="rail-meta">
+                        <button class="rail-name-button" type="button" data-edit-rail="${escapeAttr(rail.id)}">${escapeHtml(rail.name)}</button>
+                        <span class="rail-free-slots">${free === 0 ? 'Нет свободных слотов' : `Свободно ${free} из ${rail.slots}`}</span>
+                      </div>
+                    </header>
+                    <div class="rail-body" data-rail-body="${escapeAttr(rail.id)}">
+                      <div class="slot-hover"></div>
+                      <div class="slot-index">${Array.from({ length: rail.slots }, (_, i) => `<span>${i + 1}</span>`).join('')}</div>
+                      ${rail.devices.map(device => `${occupiedZoneHtml(device)}${deviceHtml(device, rail.slots)}${phaseStripHtml(device)}`).join('')}
                     </div>
-                  </header>
-                  <div class="rail-body" data-rail-body="${escapeAttr(rail.id)}">
-                    <div class="slot-hover"></div>
-                    <div class="slot-index">${Array.from({ length: rail.slots }, (_, i) => `<span>${i + 1}</span>`).join('')}</div>
-                    ${rail.devices.map(device => `${occupiedZoneHtml(device)}${deviceHtml(device, rail.slots)}${phaseStripHtml(device)}`).join('')}
-                  </div>
-                </section>
-              `;
-            }).join('')}
-            ${terminalRowHtml('bottom')}
-          </div>
-          <button class="floating-add board-add-floating" type="button" data-add-rail title="Добавить ряд" aria-label="Добавить ряд">
-            ${mdiIcon('mdi-plus')}
-          </button>
-        </section>
-        ${consumersPanelHtml()}
-      `;
+                  </section>
+                `;
+              }).join('')}
+              ${terminalRowHtml('bottom')}
+            </div>
+            <button class="floating-add board-add-floating" type="button" data-add-rail title="Добавить ряд" aria-label="Добавить ряд">
+              ${mdiIcon('mdi-plus')}
+            </button>
+          </section>
+        `;
+        const previous = els.rails.querySelector('.board');
+        if (previous) previous.outerHTML = markup.trim();
+        else els.rails.insertAdjacentHTML('afterbegin', markup.trim());
+        boardElements = null;
+      }
+      if (consumers) {
+        const previous = els.rails.querySelector('.consumers-panel');
+        if (previous) previous.outerHTML = consumersPanelHtml().trim();
+        else els.rails.insertAdjacentHTML('beforeend', consumersPanelHtml().trim());
+      }
+      syncBoardSelection();
       syncPhaseFilterButtons();
       syncWirePendingDevice();
     }
@@ -2256,7 +2407,7 @@
     }
 
     function findWire(id) {
-      return state.project.wires.find(wire => wire.id === id) || null;
+      return getProjectIndexes().wires.get(id) || null;
     }
 
     function capturePointerSafely(element, pointerId) {
@@ -2268,7 +2419,7 @@
     }
 
     function deviceCenterInBoard(deviceId, boardRect) {
-      const deviceEl = els.rails.querySelector(`[data-device="${CSS.escape(deviceId)}"]`);
+      const deviceEl = getBoardElements().devices.get(deviceId);
       if (!deviceEl) return null;
       const rect = deviceEl.getBoundingClientRect();
       return {
@@ -2278,7 +2429,7 @@
     }
 
     function deviceRectInBoard(deviceId, boardRect) {
-      const deviceEl = els.rails.querySelector(`[data-device="${CSS.escape(deviceId)}"]`);
+      const deviceEl = getBoardElements().devices.get(deviceId);
       if (!deviceEl) return null;
       const rect = deviceEl.getBoundingClientRect();
       return {
@@ -2294,8 +2445,8 @@
     }
 
     function connectableElement(id) {
-      return els.rails.querySelector(`[data-device="${CSS.escape(id)}"]`)
-        || els.rails.querySelector(`[data-terminal="${CSS.escape(id)}"]`);
+      const elements = getBoardElements();
+      return elements.devices.get(id) || elements.terminals.get(id) || null;
     }
 
     function connectableRectInBoard(id, boardRect, rectCache = null) {
@@ -2673,18 +2824,13 @@
     }
 
     function findDeviceByConsumer(consumerId) {
-      for (const rail of state.project.rails) {
-        for (const device of rail.devices) {
-          if (normalizeDeviceConsumerIds(device.consumerIds).includes(consumerId)) {
-            return { rail, device };
-          }
-        }
-      }
-      return null;
+      return getProjectIndexes().deviceByConsumer.get(consumerId) || null;
     }
 
+    const numberFormatter = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
+
     function formatNumber(value) {
-      return new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(Number(value) || 0);
+      return numberFormatter.format(Number(value) || 0);
     }
 
     function formatPower(value) {
@@ -2956,11 +3102,7 @@
     }
 
     function findTerminal(id) {
-      for (const row of TERMINAL_ROWS) {
-        const terminal = state.project.terminals?.[row]?.find(item => item.id === id);
-        if (terminal) return { row, terminal };
-      }
-      return null;
+      return getProjectIndexes().terminals.get(id) || null;
     }
 
     function terminalItems(row) {
@@ -3042,6 +3184,7 @@
       if (found.row !== row) {
         terminalItems(found.row).splice(terminalItems(found.row).findIndex(item => item.id === id), 1);
         terminalItems(row).push(found.terminal);
+        projectIndexes = null;
       }
       found.terminal.start = start;
       return true;
@@ -3119,13 +3262,13 @@
         renderDeviceConsumerPicker([]);
       }
 
-      renderIcons();
       els.deviceWidth.max = String(rail.slots);
       openModal(els.deviceModal);
+      renderIcons();
       setTimeout(() => els.deviceTitle.focus(), 0);
     }
 
-    function closeDeviceModal() {
+    function closeDeviceModal(renderProject = true) {
       closeModal(els.deviceModal);
       closeColorPopover();
       if (els.iconSearch) els.iconSearch.value = '';
@@ -3133,7 +3276,7 @@
       lastRenderedIconListKey = '';
       state.pendingPlacement = null;
       state.editingId = null;
-      render();
+      if (renderProject) render();
     }
 
     function openRailModal(railId) {
@@ -3169,7 +3312,7 @@
     }
 
     function findConsumer(id) {
-      return state.project.consumers.find(consumer => consumer.id === id) || null;
+      return getProjectIndexes().consumers.get(id) || null;
     }
 
     function consumerSections() {
@@ -3471,7 +3614,7 @@
       unlinkConsumersFromOtherDevices(device.consumerIds, device.id);
       state.editingId = device.id;
       setStatus('Оборудование добавлено. Перетаскивайте его по рейке или тяните правый край.');
-      closeDeviceModal();
+      closeDeviceModal(false);
       recordHistory();
       render();
     }
@@ -3495,7 +3638,7 @@
       found.rail.devices = found.rail.devices.filter(item => item.id !== found.device.id);
       targetRail.devices.push(updated);
       setStatus('Изменения оборудования сохранены.');
-      closeDeviceModal();
+      closeDeviceModal(false);
       recordHistory();
       render();
     }
@@ -4420,7 +4563,7 @@
       if (!phaseFilterButton) return;
       const phase = phaseFilterButton.dataset.phaseFilter;
       state.phaseFilter = state.phaseFilter === phase ? null : phase;
-      renderRails();
+      syncBoardSelection();
       syncPhaseFilterButtons(true);
     });
     els.iconSearch.addEventListener('input', debounce(renderIcons, 120));
@@ -5465,9 +5608,6 @@
       : 'straight';
     els.labelCornerStyle.value = state.labelCornerStyle;
     restoreCollapsedConsumerSections();
-
-    buildMdiIconSearchIndex();
-    iconFilterCache.clear();
 
     const saved = storage.read(STORAGE_KEY + '-autosave');
     if (saved !== null) {
